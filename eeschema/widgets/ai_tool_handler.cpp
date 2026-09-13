@@ -318,6 +318,17 @@ static bool endpointIsLive( SCH_SCREEN* aScreen, SCH_SHEET_PATH& aSheet, SCH_LIN
             return true;
     }
 
+    // A label is an attachment too. Without this, a wire running from a pin to a
+    // label -- ordinary, correct schematic drawing -- looks like debris.
+    for( KICAD_T type : { SCH_LABEL_T, SCH_GLOBAL_LABEL_T, SCH_HIER_LABEL_T } )
+    {
+        for( SCH_ITEM* item : aScreen->Items().OfType( type ) )
+        {
+            if( item->GetPosition() == aPos )
+                return true;
+        }
+    }
+
     return false;
 }
 
@@ -362,17 +373,32 @@ static bool routeWireBetween( SCH_EDIT_FRAME* aFrame, SCH_SCREEN* aScreen, SCH_C
     {
         SCH_SYMBOL* symbol = static_cast<SCH_SYMBOL*>( item );
 
-        if( symbol == ownerA || symbol == ownerB )
-            continue;
+        const bool isEndpointPart = ( symbol == ownerA || symbol == ownerB );
 
-        obstacles.push_back( symbol->GetBodyBoundingBox() );
+        // The two parts being joined get their BODIES excused -- the wire has to
+        // reach their pins, so it starts and ends on them.
+        if( !isEndpointPart )
+            obstacles.push_back( symbol->GetBodyBoundingBox() );
 
         // Pins are obstacles in their own right, and the dangerous kind. A wire
         // crossing a part's BODY is ugly; a wire crossing a part's PIN joins
-        // that pin to this net, silently and invisibly. A power symbol's pin
-        // caught under a passing ground wire is a short nothing reports.
+        // that pin to this net, silently and invisibly.
+        //
+        // That includes the endpoint parts' OWN other pins, which excusing the
+        // whole symbol used to skip. Tying two pins of one package together --
+        // EN to VIN on a regulator, say -- ran a wire straight along the pin row
+        // and through every pin in between. On a SOT-23-5 that is pin 4, NC,
+        // which then joined the supply. check reported the short correctly, the
+        // part was moved to clear it, the net was re-issued, and the wire was
+        // drawn through pin 4 again. The agent alternated between its only two
+        // moves for forty rounds against a fault that regenerated itself.
         for( SCH_PIN* pin : symbol->GetPins() )
+        {
+            if( pin == aFrom || pin == aTo )
+                continue;
+
             obstacles.push_back( BOX2I( pin->GetPosition() ) );
+        }
     }
 
     auto blocked = []( const std::vector<BOX2I>& aObstacles, const VECTOR2I& aStart,
@@ -1787,8 +1813,20 @@ static wxString handleConnectNet( AI_ASSISTANT_PANEL* aPanel, const json& aArgs 
             if( line->GetLayer() != LAYER_WIRE || doomed.count( item ) )
                 continue;
 
+            // EITHER end, not both.
+            //
+            // Requiring both was the wrong test, and it left exactly the debris
+            // it was written to remove. A wire drawn pin-to-pin keeps its far
+            // end on a pin when the near part moves away, so the usual leftover
+            // has one live end and one hanging -- which this let through. The
+            // sheet ended up with five of them, drawn as little squares hanging
+            // in space, and ERC reporting unconnected endpoints on a circuit
+            // that was otherwise correct.
+            //
+            // Every wire this tool draws runs from a pin to a pin through
+            // corners that touch other wires, so a free end is always debris.
             if( !endpointIsLive( screen, currentSheet, line, line->GetStartPoint() )
-                && !endpointIsLive( screen, currentSheet, line, line->GetEndPoint() ) )
+                || !endpointIsLive( screen, currentSheet, line, line->GetEndPoint() ) )
             {
                 doomed.insert( item );
             }
@@ -4580,14 +4618,38 @@ static wxString handleCheck( AI_ASSISTANT_PANEL* aPanel, const json& aArgs )
     }
 
     json result;
+    // Three states, not two.
+    //
+    // "ok" used to mean problems.empty(), so anything KiCad grades a warning
+    // collapsed into "fine" -- and KiCad's severity table is written for a human
+    // who skims the warning list, not for something that reads one field and
+    // moves on. A dangling wire is a warning. Two different net names on one
+    // node is a warning. Both were reported as ERC passing, and were then
+    // repeated back to the engineer as "ERC clean" on a sheet that visibly was
+    // not.
+    //
+    // So: clean, warnings, or problems. "ok" now means genuinely nothing wrong,
+    // which is the only reading of that word that cannot mislead.
+    const bool clean = problems.empty() && warnings.empty();
+
     result["status"] = "ok";
-    result["ok"] = problems.empty();
+    result["ok"] = clean;
+    result["severity"] = problems.empty() ? ( warnings.empty() ? "clean" : "warnings" )
+                                          : "problems";
     result["component_count"] = (int) symbols.size();
     result["problems"] = problems;
     result["warnings"] = warnings;
 
-    if( problems.empty() && warnings.empty() )
+    if( clean )
+    {
         result["note"] = "Nothing wrong found.";
+    }
+    else if( problems.empty() )
+    {
+        result["note"] = "No errors, but the warnings below are real and the engineer can "
+                         "see them on the sheet. Fix what you can and say plainly what is "
+                         "left -- do not report this as clean.";
+    }
 
     return wxString::FromUTF8( result.dump().c_str() );
 }
